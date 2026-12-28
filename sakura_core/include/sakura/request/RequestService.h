@@ -1,4 +1,4 @@
-/*! @file
+﻿/*! @file
  * @brief Transport-neutral request contracts and bounded request orchestration.
  */
 /*

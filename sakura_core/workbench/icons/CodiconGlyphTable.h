@@ -1,4 +1,4 @@
-/*! @file
+﻿/*! @file
 	@brief 同梱 codicon.ttf のアイコン名 → コードポイント表（自動生成）
 
 	実 VS Code の `$(name)` は `vs/base/common/codicons.ts` の `Codicon` が持つ語彙で

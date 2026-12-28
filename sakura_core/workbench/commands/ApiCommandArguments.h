@@ -1,4 +1,4 @@
-/*! @file
+﻿/*! @file
  * @brief The argument lists VS Code's own API commands are called with.
  */
 /*

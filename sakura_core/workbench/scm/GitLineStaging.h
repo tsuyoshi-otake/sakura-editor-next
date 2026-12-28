@@ -1,4 +1,4 @@
-/*! @file
+﻿/*! @file
  * @brief Staging a selected part of a change, as upstream's `staging.ts` does it.
  */
 /*

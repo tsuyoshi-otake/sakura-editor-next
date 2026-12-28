@@ -153,7 +153,7 @@ static_assert(HasValidCodiconGlyphs(), "Expected 746 sorted unique Codicon names
 def generate(archive: Path) -> bytes:
     entries = read_entries(archive)
     rows = "".join(f"\t{{ L\"{name}\", L'\\u{code:04X}' }},\n" for name, code in entries)
-    return (PRELUDE + rows + EPILOGUE).encode("utf-8")
+    return (PRELUDE + rows + EPILOGUE).encode("utf-8-sig")
 
 
 def main() -> int:
