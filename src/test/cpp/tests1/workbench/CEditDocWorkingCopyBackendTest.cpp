@@ -481,7 +481,13 @@ TEST_F(CEditDocWorkingCopyBackendTest, SaveAsCancelsOrCommitsSelectedEncodingAnd
 	RevertFile target;
 	ASSERT_TRUE(target.Create());
 	ASSERT_TRUE(target.Write("existing target"));
-	auto targetUri = platform::uri::Uri::FromWindowsPath(target.Path());
+	// TEMP may contain an 8.3 alias. Keep that spelling in the picker, but
+	// derive the expected long path independently before Save As runs.
+	wchar_t longTarget[MAX_PATH]{};
+	const auto length = ::GetLongPathNameW(target.Path(), longTarget, MAX_PATH);
+	ASSERT_GT(length, 0u);
+	ASSERT_LT(length, std::size(longTarget));
+	auto targetUri = platform::uri::Uri::FromWindowsPath(longTarget);
 	ASSERT_TRUE(targetUri);
 	const auto targetIdentity = EditorDocumentIdentity::FromResource(std::move(targetUri).TakeValue());
 	const EditorWorkingCopySaveAsBackendRequest save{ .source = {
