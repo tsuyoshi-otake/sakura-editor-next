@@ -54,6 +54,12 @@
     <LinkIncremental>false</LinkIncremental>
     <FmtLibrary>fmt.lib</FmtLibrary>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release' And ('$(SAKURA_GENERATE_ASSEMBLY_LISTINGS)'=='1' Or '$(SAKURA_GENERATE_ASSEMBLY_LISTINGS)'=='true')">
+    <!-- An x86 LTCG link can exhaust its heap after writing some .asm files.
+         Its automatic x64 retry then collides with those files without running
+         RemoveSakuraAssemblyListingsBeforeLink again. Start that link on x64. -->
+    <LinkToolPath Condition="'$(Platform)'=='x64' and '$(PreferredToolArchitecture)'=='x86' and '$(LinkToolPath)'=='' and '$(LinkToolExe)'=='' and Exists('$(VCToolsInstallDir)bin\HostX64\x64\link.exe')">$(VCToolsInstallDir)bin\HostX64\x64</LinkToolPath>
+  </PropertyGroup>
   <ItemDefinitionGroup Label="sakura.common">
     <ClCompile>
       <AdditionalIncludeDirectories>$(ProjectDir)terminal\vendor\windows_terminal\sakura_compat;$(ProjectDir)terminal\vendor\windows_terminal\src;$(ProjectDir)terminal\vendor\windows_terminal\src\inc;$(ProjectDir)terminal\vendor\windows_terminal\src\types;$(ProjectDir)..\src\main\cpp;$(ProjectDir)..\src\main\resources;$(ProjectDir)include;$(ProjectDir).;$(ProjectDir)..\externals;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>

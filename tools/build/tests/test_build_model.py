@@ -1833,6 +1833,22 @@ class RunnerTests(unittest.TestCase):
                     )
             self.assertEqual("JOBS_INVALID", raised.exception.code)
 
+    def test_listing_link_avoids_x86_heap_restart_and_respects_tool_overrides(self):
+        root = ET.parse(REPO_ROOT / "sakura_core" / "sakura.vcxproj").getroot()
+        group, = (g for g in root.findall("{*}PropertyGroup") if g.find("{*}LinkToolPath") is not None)
+        scope = group.attrib["Condition"]
+        self.assertIn("'$(Configuration)'=='Release'", scope)
+        for enabled in ("1", "true"):
+            self.assertIn(f"'$(SAKURA_GENERATE_ASSEMBLY_LISTINGS)'=='{enabled}'", scope)
+        linker = group.find("{*}LinkToolPath")
+        guard = linker.attrib["Condition"]
+        self.assertIn("'$(Platform)'=='x64'", guard)
+        self.assertIn("'$(PreferredToolArchitecture)'=='x86'", guard)
+        for override in ("LinkToolPath", "LinkToolExe"):
+            self.assertIn(f"'$({override})'==''", guard)
+        self.assertEqual(r"$(VCToolsInstallDir)bin\HostX64\x64", linker.text)
+        self.assertIn(f"Exists('{linker.text}\\link.exe')", guard)
+
     def test_release_listing_product_link_discards_only_provisional_listings(self):
         project = Path(__file__).resolve().parents[3] / "sakura_core" / "sakura.vcxproj"
         root = ET.parse(project).getroot()
