@@ -65,10 +65,11 @@
 | フォルダーを閉じる | <kbd>Ctrl</kbd>+<kbd>K</kbd> → <kbd>F</kbd> |
 | 表示を拡大・縮小・リセット | <kbd>Ctrl</kbd>+<kbd>+</kbd> ／ <kbd>Ctrl</kbd>+<kbd>-</kbd> ／ <kbd>Ctrl</kbd>+<kbd>0</kbd> |
 | Markdown のソースとプレビューを切り替える | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
-| Markdown のプレビューを横に開く | <kbd>Ctrl</kbd>+<kbd>K</kbd> → <kbd>V</kbd> |
 | 拡張機能を開く | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd> |
 
 「→」の後のキーは 5 秒以内に押してください。
+
+Markdown の本文とプレビューを左右に並べるには、Markdown ファイルを開き、タブバーのプレビューボタンを押します。もう一度押すと本文だけに戻ります。
 
 ## ターミナル
 
@@ -87,7 +88,7 @@
 3. 左下に目的の接続先が表示されたら、ターミナルを開いて `pwd` で作業場所を確認します。
 4. 接続先に導入済みの **Claude Code** は `claude`、**Codex** は `codex` で起動します。各ツールの利用設定は接続先のユーザーごとに必要です。
 
-**「パスを貼り付け」** は、画像やファイルの転送後に、転送先の Linux パスを元の Bash の入力行に挿入します。Enter は送りません。「取り消し」を選ぶと入力せずに終わります。起動中の AI ツールに画像を直接添付する操作には使えません。
+**「パスを貼り付け」** は、画像やファイルを転送した後に使います。確認画面で接続先とパスを確かめて「はい」を選ぶと、元の Bash の入力行に Linux の絶対パスが入ります。Enter は送りません。貼り付け待ちの間に「取り消し」を選ぶと、入力せずに終わります。起動中の AI ツールへの直接添付には使えません。
 
 [CLI の起動確認とファイル転送の例](docs/user/terminal.md#リモート端末での操作) ・ [保存・再接続・ポート転送](docs/remote-development.md)
 
@@ -95,7 +96,7 @@
 
 | やりたいこと | 操作と詳しい手順 |
 | --- | --- |
-| Markdown を編集しながら読む | タブバーのプレビューボタンで本文とプレビューを左右に並べます。[Markdown の数式と TeX・PDF](docs/tex.md) |
+| 数式や PDF を確認する | [Markdown の数式と TeX・PDF](docs/tex.md) |
 | ターミナルでコピー・貼り付けをする | [キー操作、画像の扱い、Ctrl+A の設定](docs/user/terminal.md) |
 | Git・GitHub を使う | ソース管理には Git、Pull Requests・Issues・Actions には GitHub CLI 2.93.0 以上が必要です。[設定とトラブルシューティング](docs/user/git-github-cli-troubleshooting.md)（[English](docs/user/git-github-cli-troubleshooting.en.md)・[简体中文](docs/user/git-github-cli-troubleshooting.zh-CN.md)） |
 | Python をデバッグする | ローカルの Python と debugpy を使います。[起動構成とブレークポイント](docs/user/python-debug.md) |
@@ -111,6 +112,6 @@
 
 Sakura Editor NEXT は [サクラエディタ](https://github.com/sakura-editor/sakura) から派生したプロジェクトです。
 
-- [開発環境・ビルド・テスト](CONTRIBUTING.md) ・ [SENP パッケージ仕様](docs/senp-package-format.md)
+- [開発環境・ビルド・テスト](CONTRIBUTING.md) ・ [設計資料](docs/subsystems/README.md) ・ [SENP パッケージ仕様](docs/senp-package-format.md)
 - [開発版のビルド](https://github.com/tsuyoshi-otake/sakura-editor-next/actions/workflows/build-sakura.yml?query=branch%3Amain) ・ [リリース一覧](https://github.com/tsuyoshi-otake/sakura-editor-next/releases)
 - [セキュリティ情報](https://github.com/tsuyoshi-otake/sakura-editor-next/security/advisories) ・ [zlib License](LICENSE)
